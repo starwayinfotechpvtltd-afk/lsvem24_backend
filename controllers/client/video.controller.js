@@ -694,244 +694,481 @@ exports.shortsOfUser = async (req, res) => {
   }
 };
 
+// Parse comma-separated or array ObjectId inputs into unique mongoose.Types.ObjectId instances
+const parseObjectIdList = (raw) => {
+  if (!raw) return [];
+  const rawItems = Array.isArray(raw) ? raw : String(raw).split(",");
+  const seen = new Set();
+  const ids = [];
+  for (const item of rawItems) {
+    const trimmed = String(item || "").trim();
+    if (trimmed && mongoose.Types.ObjectId.isValid(trimmed) && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      ids.push(new mongoose.Types.ObjectId(trimmed));
+    }
+  }
+  return ids;
+};
+
+const parseValidObjectId = (value) => {
+  if (value && value !== "null" && value !== "" && mongoose.Types.ObjectId.isValid(value)) {
+    return new mongoose.Types.ObjectId(value);
+  }
+  return null;
+};
+
+// Collect watched video IDs from MongoDB WatchHistory (for logged-in users) and client headers/query (for guests & recent watches)
+const getWatchedVideoIds = async (req, userId) => {
+  const clientWatchedIds = parseObjectIdList(
+    req.headers["x-watched-ids"] || req.query.watchedIds || req.body?.watchedIds
+  );
+
+  let dbWatchedIds = [];
+  if (userId) {
+    dbWatchedIds = await WatchHistory.distinct("videoId", { userId });
+  }
+
+  const seen = new Set();
+  const merged = [];
+  for (const id of [...dbWatchedIds, ...clientWatchedIds]) {
+    if (!id) continue;
+    const key = id.toString();
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(id instanceof mongoose.Types.ObjectId ? id : new mongoose.Types.ObjectId(key));
+    }
+  }
+  return merged;
+};
+
+const buildRelativeTimeExpr = (nowDate) => ({
+  $let: {
+    vars: {
+      timeDiff: { $subtract: [nowDate, "$createdAt"] },
+    },
+    in: {
+      $concat: [
+        {
+          $switch: {
+            branches: [
+              {
+                case: { $gte: ["$$timeDiff", 31536000000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 31536000000] } } }, " years ago"] },
+              },
+              {
+                case: { $gte: ["$$timeDiff", 2592000000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 2592000000] } } }, " months ago"] },
+              },
+              {
+                case: { $gte: ["$$timeDiff", 604800000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 604800000] } } }, " weeks ago"] },
+              },
+              {
+                case: { $gte: ["$$timeDiff", 86400000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 86400000] } } }, " days ago"] },
+              },
+              {
+                case: { $gte: ["$$timeDiff", 3600000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 3600000] } } }, " hours ago"] },
+              },
+              {
+                case: { $gte: ["$$timeDiff", 60000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 60000] } } }, " minutes ago"] },
+              },
+              {
+                case: { $gte: ["$$timeDiff", 1000] },
+                then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 1000] } } }, " seconds ago"] },
+              },
+              { case: true, then: "Just now" },
+            ],
+          },
+        },
+      ],
+    },
+  },
+});
+
+const buildHomeVideoDetailStages = (userId, nowDate) => [
+  {
+    $lookup: {
+      from: "users",
+      localField: "channelId",
+      foreignField: "channelId",
+      as: "channel",
+    },
+  },
+  {
+    $unwind: {
+      path: "$channel",
+      preserveNullAndEmptyArrays: true,
+    },
+  },
+  {
+    $lookup: {
+      from: "userwisesubscriptions",
+      let: {
+        channelId: "$channelId",
+        user: userId,
+      },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ["$channelId", "$$channelId"] },
+                ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }]),
+              ],
+            },
+          },
+        },
+      ],
+      as: "isSubscribed",
+    },
+  },
+  {
+    $lookup: {
+      from: "watchhistories",
+      let: { videoId: "$_id" },
+      pipeline: [
+        {
+          $match: {
+            $expr: { $eq: ["$videoId", "$$videoId"] },
+          },
+        },
+      ],
+      as: "views",
+    },
+  },
+  {
+    $lookup: {
+      from: "savetowatchlaters",
+      let: { videoId: "$_id", user: userId },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ["$videoId", "$$videoId"] },
+                ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }]),
+              ],
+            },
+          },
+        },
+      ],
+      as: "isSaveToWatchLater",
+    },
+  },
+  {
+    $project: {
+      _id: 1,
+      title: 1,
+      videoType: 1,
+      videoTime: 1,
+      videoUrl: 1,
+      videoImage: 1,
+      scheduleType: 1,
+      scheduleTime: 1,
+      videoPrivacyType: 1,
+      channelId: 1,
+      views: { $size: "$views" },
+      channelType: "$channel.channelType",
+      subscriptionCost: "$channel.subscriptionCost",
+      videoUnlockCost: "$channel.videoUnlockCost",
+      channelName: "$channel.fullName",
+      channelImage: "$channel.image",
+      isSubscribed: { $cond: [{ $eq: [{ $size: "$isSubscribed" }, 0] }, false, true] },
+      isSaveToWatchLater: {
+        $cond: [{ $eq: [{ $size: "$isSaveToWatchLater" }, 0] }, false, true],
+      },
+      time: buildRelativeTimeExpr(nowDate),
+    },
+  },
+];
+
+const buildShortDetailStages = (userId) => [
+  {
+    $lookup: {
+      from: "users",
+      localField: "channelId",
+      foreignField: "channelId",
+      as: "channel",
+    },
+  },
+  {
+    $unwind: {
+      path: "$channel",
+      preserveNullAndEmptyArrays: true,
+    },
+  },
+  {
+    $lookup: {
+      from: "userwisesubscriptions",
+      let: {
+        channelId: "$channel.channelId",
+        user: userId,
+      },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ["$channelId", "$$channelId"] },
+                ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }]),
+              ],
+            },
+          },
+        },
+      ],
+      as: "isSubscribed",
+    },
+  },
+  {
+    $lookup: {
+      from: "videocomments",
+      let: {
+        videoId: "$_id",
+      },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$recursiveCommentId", null] }],
+            },
+          },
+        },
+      ],
+      as: "totalComments",
+    },
+  },
+  {
+    $lookup: {
+      from: "likehistoryofvideos",
+      let: {
+        videoId: "$_id",
+        user: userId,
+      },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ["$videoId", "$$videoId"] },
+                ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }]),
+              ],
+            },
+          },
+        },
+      ],
+      as: "likeHistory",
+    },
+  },
+  {
+    $unwind: {
+      path: "$likeHistory",
+      preserveNullAndEmptyArrays: true,
+    },
+  },
+  {
+    $lookup: {
+      from: "watchhistories",
+      let: { videoId: "$_id" },
+      pipeline: [
+        {
+          $match: {
+            $expr: { $eq: ["$videoId", "$$videoId"] },
+          },
+        },
+      ],
+      as: "views",
+    },
+  },
+  {
+    $lookup: {
+      from: "likehistoryofvideos",
+      let: { videoId: "$_id" },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$likeOrDislike", "like"] }],
+            },
+          },
+        },
+      ],
+      as: "realLikes",
+    },
+  },
+  {
+    $lookup: {
+      from: "likehistoryofvideos",
+      let: { videoId: "$_id" },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$likeOrDislike", "dislike"] }],
+            },
+          },
+        },
+      ],
+      as: "realDislikes",
+    },
+  },
+  {
+    $lookup: {
+      from: "savetowatchlaters",
+      let: { videoId: "$_id", user: userId },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ["$videoId", "$$videoId"] },
+                ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }]),
+              ],
+            },
+          },
+        },
+      ],
+      as: "isSaveToWatchLater",
+    },
+  },
+  {
+    $project: {
+      like: { $max: [{ $ifNull: ["$like", 0] }, { $size: "$realLikes" }] },
+      dislike: { $max: [{ $ifNull: ["$dislike", 0] }, { $size: "$realDislikes" }] },
+      shareCount: 1,
+      title: 1,
+      videoType: 1,
+      videoTime: 1,
+      videoUrl: 1,
+      hlsUrl: 1,
+      processingStatus: 1,
+      processingProgress: 1,
+      qualities: 1,
+      originalUrl: 1,
+      videoImage: 1,
+      description: 1,
+      hashTag: 1,
+      userId: 1,
+      channelId: 1,
+      videoPrivacyType: 1,
+      commentType: 1,
+      createdAt: 1,
+      channelType: {
+        $cond: [
+          { $eq: ["$channel.channelType", "2"] },
+          2,
+          {
+            $cond: [{ $eq: ["$channel.channelType", 2] }, 2, 1],
+          },
+        ],
+      },
+      subscriptionCost: { $ifNull: ["$channel.subscriptionCost", 0] },
+      videoUnlockCost: { $ifNull: ["$channel.videoUnlockCost", 0] },
+      channelName: "$channel.fullName",
+      channelImage: "$channel.image",
+      totalComments: { $size: "$totalComments" },
+      isSubscribed: {
+        $cond: [{ $eq: [{ $size: "$isSubscribed" }, 0] }, false, true],
+      },
+      isSaveToWatchLater: {
+        $cond: [{ $eq: [{ $size: "$isSaveToWatchLater" }, 0] }, false, true],
+      },
+      isLike: {
+        $cond: [{ $eq: ["$likeHistory.likeOrDislike", "like"] }, true, false],
+      },
+      isDislike: {
+        $cond: [{ $eq: ["$likeHistory.likeOrDislike", "dislike"] }, true, false],
+      },
+      views: { $size: "$views" },
+    },
+  },
+];
+
+/**
+ * Returns newly uploaded unwatched videos first (newest -> oldest).
+ * Once all unwatched videos are exhausted (or when none exist), fills remaining
+ * slots with previously watched ("old") videos sampled randomly.
+ */
+const fetchUnwatchedThenRandomWatched = async ({
+  baseMatch,
+  watchedIds,
+  excludeIds,
+  start,
+  limit,
+  detailStages,
+}) => {
+  const safeStart = Math.max(1, start || 1);
+  const safeLimit = Math.max(1, limit || 20);
+  const offset = (safeStart - 1) * safeLimit;
+
+  const unwatchedMatch =
+    watchedIds.length > 0 ? { ...baseMatch, _id: { $nin: watchedIds } } : { ...baseMatch };
+
+  const unwatchedCount = await Video.countDocuments(unwatchedMatch);
+
+  let unwatchedItems = [];
+  if (offset < unwatchedCount) {
+    unwatchedItems = await Video.aggregate([
+      { $match: unwatchedMatch },
+      { $sort: { createdAt: -1 } },
+      { $skip: offset },
+      { $limit: safeLimit },
+      ...detailStages,
+    ]);
+  }
+
+  const remaining = safeLimit - unwatchedItems.length;
+  let randomWatchedItems = [];
+
+  if (remaining > 0 && watchedIds.length > 0) {
+    const excludedSet = new Set([
+      ...excludeIds.map((id) => id.toString()),
+      ...unwatchedItems.map((item) => item._id.toString()),
+    ]);
+    const eligibleWatchedIds = watchedIds.filter((id) => !excludedSet.has(id.toString()));
+
+    if (eligibleWatchedIds.length > 0) {
+      randomWatchedItems = await Video.aggregate([
+        {
+          $match: {
+            ...baseMatch,
+            _id: { $in: eligibleWatchedIds },
+          },
+        },
+        { $sample: { size: remaining } },
+        ...detailStages,
+      ]);
+    }
+  }
+
+  return [...unwatchedItems, ...randomWatchedItems];
+};
+
 //get all shorts for user (shorts)
 exports.getShorts = async (req, res) => {
   try {
-    // if (!req.query.userId) {
-    //   return res.status(200).json({ status: false, message: "Oops ! Invalid details!" });
-    // }
-
     const start = req.query.start ? parseInt(req.query.start) : 1;
     const limit = req.query.limit ? parseInt(req.query.limit) : 50;
 
-    const userId = req.query.userId && req.query.userId !== "null" && req.query.userId !== "" && mongoose.Types.ObjectId.isValid(req.query.userId)
-      ? new mongoose.Types.ObjectId(req.query.userId)
-      : null;
+    const userId = parseValidObjectId(req.query.userId);
+    const watchedIds = await getWatchedVideoIds(req, userId);
+    const excludeIds = parseObjectIdList(req.headers["x-exclude-ids"] || req.query.excludeIds);
 
-    const [shorts] = await Promise.all([
-      Video.aggregate([
-        {
-          $match: {
-            isActive: true,
-            scheduleType: 2,
-            visibilityType: 1,
-            videoType: 2,
-          },
-        },
-        {
-          $lookup: {
-            from: "users",
-            localField: "channelId",
-            foreignField: "channelId",
-            as: "channel",
-          },
-        },
-        {
-          $unwind: {
-            path: "$channel",
-            preserveNullAndEmptyArrays: true,
-          },
-        },
-        {
-          $lookup: {
-            from: "userwisesubscriptions",
-            let: {
-              channelId: "$channel.channelId",
-              user: userId,
-            },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $eq: ["$channelId", "$$channelId"] },
-                      ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }])
-                    ],
-                  },
-                },
-              },
-            ],
-            as: "isSubscribed",
-          },
-        },
-        {
-          $lookup: {
-            from: "videocomments",
-            let: {
-              videoId: "$_id",
-            },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$recursiveCommentId", null] }],
-                  },
-                },
-              },
-            ],
-            as: "totalComments",
-          },
-        },
-        {
-          $lookup: {
-            from: "likehistoryofvideos",
-            let: {
-              videoId: "$_id",
-              user: userId,
-            },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $eq: ["$videoId", "$$videoId"] },
-                      ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }])
-                    ],
-                  },
-                },
-              },
-            ],
-            as: "likeHistory",
-          },
-        },
-        {
-          $unwind: {
-            path: "$likeHistory",
-            preserveNullAndEmptyArrays: true, //return empty values
-          },
-        },
-        {
-          $lookup: {
-            from: "watchhistories",
-            let: { videoId: "$_id" },
-            pipeline: [
-              {
-                $match: {
-                  $expr: { $eq: ["$videoId", "$$videoId"] },
-                },
-              },
-            ],
-            as: "views",
-          },
-        },
-        {
-          $lookup: {
-            from: "likehistoryofvideos",
-            let: { videoId: "$_id" },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$likeOrDislike", "like"] }],
-                  },
-                },
-              },
-            ],
-            as: "realLikes",
-          },
-        },
-        {
-          $lookup: {
-            from: "likehistoryofvideos",
-            let: { videoId: "$_id" },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$likeOrDislike", "dislike"] }],
-                  },
-                },
-              },
-            ],
-            as: "realDislikes",
-          },
-        },
-        {
-          $lookup: {
-            from: "savetowatchlaters",
-            let: { videoId: "$_id", user: userId },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $eq: ["$videoId", "$$videoId"] },
-                      ...(userId ? [{ $eq: ["$userId", "$$user"] }] : [{ $eq: [true, false] }])
-                    ],
-                  },
-                },
-              },
-            ],
-            as: "isSaveToWatchLater",
-          },
-        },
-        {
-          $project: {
-            like: { $max: [{ $ifNull: ["$like", 0] }, { $size: "$realLikes" }] },
-            dislike: { $max: [{ $ifNull: ["$dislike", 0] }, { $size: "$realDislikes" }] },
-            shareCount: 1,
-            title: 1,
-            videoType: 1,
-            videoTime: 1,
-            videoUrl: 1,
-            hlsUrl: 1,
-            processingStatus: 1,
-            processingProgress: 1,
-            qualities: 1,
-            originalUrl: 1,
-            videoImage: 1,
-            description: 1,
-            hashTag: 1,
-            userId: 1,
-            channelId: 1,
-            videoPrivacyType: 1,
-            commentType: 1,
-            createdAt: 1,
-            channelType: {
-              $cond: [
-                { $eq: ["$channel.channelType", "2"] },
-                2,
-                {
-                  $cond: [
-                    { $eq: ["$channel.channelType", 2] },
-                    2,
-                    1
-                  ]
-                }
-              ]
-            },
-            subscriptionCost: { $ifNull: ["$channel.subscriptionCost", 0] },
-            videoUnlockCost: { $ifNull: ["$channel.videoUnlockCost", 0] },
-            channelName: "$channel.fullName",
-            channelImage: "$channel.image",
-            totalComments: { $size: "$totalComments" },
-            isSubscribed: {
-              $cond: [{ $eq: [{ $size: "$isSubscribed" }, 0] }, false, true],
-            },
-            isSaveToWatchLater: {
-              $cond: [{ $eq: [{ $size: "$isSaveToWatchLater" }, 0] }, false, true],
-            },
-            isLike: {
-              $cond: [{ $eq: ["$likeHistory.likeOrDislike", "like"] }, true, false],
-            },
-            isDislike: {
-              $cond: [{ $eq: ["$likeHistory.likeOrDislike", "dislike"] }, true, false],
-            },
-            views: { $size: "$views" },
-          },
-        },
-        { $skip: (start - 1) * limit },
-        { $limit: limit },
-      ]),
-    ]);
-
-    // if (!user) {
-    //   return res.status(200).json({ status: false, message: "User does not found!" });
-    // }
-
-    // if (user.isBlock) {
-    //   return res.status(200).json({ status: false, message: "you are blocked by admin!" });
-    // }
+    const shorts = await fetchUnwatchedThenRandomWatched({
+      baseMatch: {
+        isActive: true,
+        scheduleType: 2,
+        visibilityType: 1,
+        videoType: 2,
+      },
+      watchedIds,
+      excludeIds,
+      start,
+      limit,
+      detailStages: buildShortDetailStages(userId),
+    });
 
     return res.status(200).json({ status: true, message: "Retrive shorts for user.", shorts });
   } catch (error) {
@@ -1495,330 +1732,68 @@ exports.videosOfHome = async (req, res) => {
     }
 
     const type = req.query.type.trim().toLowerCase();
-    // const userId = new mongoose.Types.ObjectId(req.query.userId);
+    const userId = parseValidObjectId(req.query.userId);
 
     if (type === "all") {
-      const [videos, shorts] = await Promise.all([ // user
-        // User.findOne({ _id: userId, isActive: true }),
-        Video.aggregate([
-          {
-            $match: {
-              isActive: true,
-              scheduleType: 2,
-              visibilityType: 1,
-              videoType: { $in: [1, 3] },
-            },
-          },
-          { $sort: { createdAt: -1 } },
-          { $skip: (start - 1) * limit },
-          { $limit: limit },
-          {
-            $lookup: {
-              from: "users",
-              localField: "channelId",
-              foreignField: "channelId",
-              as: "channel",
-            },
-          },
-          {
-            $unwind: {
-              path: "$channel",
-              preserveNullAndEmptyArrays: true,
-            },
-          },
-          {
-            $lookup: {
-              from: "userwisesubscriptions",
-              let: {
-                channelId: "$channelId",
-                // userId: userId,
-              },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: {
-                      $and: [{ $eq: ["$channelId", "$$channelId"] } ], //{ $eq: ["$userId", "$$userId"] }
-                    },
-                  },
-                },
-              ],
-              as: "isSubscribed",
-            },
-          },
-          {
-            $lookup: {
-              from: "watchhistories",
-              let: { videoId: "$_id" },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: { $eq: ["$videoId", "$$videoId"] },
-                  },
-                },
-              ],
-              as: "views",
-            },
-          },
-          {
-            $lookup: {
-              from: "savetowatchlaters",
-              let: { videoId: "$_id"}, // userId: userId
-              pipeline: [
-                {
-                  $match: {
-                    $expr: {
-                      $and: [{ $eq: ["$videoId", "$$videoId"] } ], // { $eq: ["$userId", "$$userId"] }
-                    },
-                  },
-                },
-              ],
-              as: "isSaveToWatchLater",
-            },
-          },
-          {
-            $project: {
-              _id: 1,
-              title: 1,
-              videoType: 1,
-              videoTime: 1,
-              videoUrl: 1,
-              videoImage: 1,
-              scheduleType: 1,
-              scheduleTime: 1,
-              videoPrivacyType: 1,
-              // userId: 1, //videoUserId
-              channelId: 1, //videoChannelId
-              views: { $size: "$views" },
-              channelType: "$channel.channelType",
-              subscriptionCost: "$channel.subscriptionCost",
-              videoUnlockCost: "$channel.videoUnlockCost",
-              channelName: "$channel.fullName",
-              channelImage: "$channel.image",
-              isSubscribed: { $cond: [{ $eq: [{ $size: "$isSubscribed" }, 0] }, false, true] },
-              isSaveToWatchLater: {
-                $cond: [{ $eq: [{ $size: "$isSaveToWatchLater" }, 0] }, false, true],
-              },
-              time: {
-                $let: {
-                  vars: {
-                    timeDiff: { $subtract: [now.toDate(), "$createdAt"] },
-                  },
-                  in: {
-                    $concat: [
-                      {
-                        $switch: {
-                          branches: [
-                            {
-                              case: { $gte: ["$$timeDiff", 31536000000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 31536000000] } } }, " years ago"] },
-                            },
-                            {
-                              case: { $gte: ["$$timeDiff", 2592000000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 2592000000] } } }, " months ago"] },
-                            },
-                            {
-                              case: { $gte: ["$$timeDiff", 604800000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 604800000] } } }, " weeks ago"] },
-                            },
-                            {
-                              case: { $gte: ["$$timeDiff", 86400000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 86400000] } } }, " days ago"] },
-                            },
-                            {
-                              case: { $gte: ["$$timeDiff", 3600000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 3600000] } } }, " hours ago"] },
-                            },
-                            {
-                              case: { $gte: ["$$timeDiff", 60000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 60000] } } }, " minutes ago"] },
-                            },
-                            {
-                              case: { $gte: ["$$timeDiff", 1000] },
-                              then: { $concat: [{ $toString: { $floor: { $divide: ["$$timeDiff", 1000] } } }, " seconds ago"] },
-                            },
-                            { case: true, then: "Just now" },
-                          ],
-                        },
-                      },
-                    ],
-                  },
-                },
-              },
-            },
-          },
-        ]),
-        Video.aggregate([
-          {
-            $match: {
-              isActive: true,
-              scheduleType: 2,
-              visibilityType: 1,
-              videoType: 2,
-            },
-          },
-          { $sort: { createdAt: -1 } },
-          { $skip: (start - 1) * limit },
-          { $limit: limit },
-          {
-            $lookup: {
-              from: "users",
-              localField: "channelId",
-              foreignField: "channelId",
-              as: "channel",
-            },
-          },
-          {
-            $unwind: {
-              path: "$channel",
-              preserveNullAndEmptyArrays: true,
-            },
-          },
-          {
-            $lookup: {
-              from: "userwisesubscriptions",
-              let: {
-                channelId: "$channel.channelId",
-                // userId: userId,
-              },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: {
-                      $and: [{ $eq: ["$channelId", "$$channelId"] } ], // { $eq: ["$userId", "$$userId"] }
-                    },
-                  },
-                },
-              ],
-              as: "isSubscribed",
-            },
-          },
-          {
-            $lookup: {
-              from: "videocomments",
-              let: {
-                videoId: "$_id",
-              },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: {
-                      $and: [{ $eq: ["$videoId", "$$videoId"] }, { $eq: ["$recursiveCommentId", null] }],
-                    },
-                  },
-                },
-              ],
-              as: "totalComments",
-            },
-          },
-          {
-            $lookup: {
-              from: "likehistoryofvideos",
-              let: {
-                videoId: "$_id",
-                // userId: userId,
-              },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: {
-                      $and: [{ $eq: ["$videoId", "$$videoId"] } ], // { $eq: ["$userId", "$$userId"] }
-                    },
-                  },
-                },
-              ],
-              as: "likeHistory",
-            },
-          },
-          {
-            $unwind: {
-              path: "$likeHistory",
-              preserveNullAndEmptyArrays: true, //return empty values
-            },
-          },
-          {
-            $lookup: {
-              from: "watchhistories",
-              let: { videoId: "$_id" },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: { $eq: ["$videoId", "$$videoId"] },
-                  },
-                },
-              ],
-              as: "views",
-            },
-          },
-          {
-            $lookup: {
-              from: "savetowatchlaters",
-              let: { videoId: "$_id" }, // , userId: userId
-              pipeline: [
-                {
-                  $match: {
-                    $expr: {
-                      $and: [{ $eq: ["$videoId", "$$videoId"] } ], // { $eq: ["$userId", "$$userId"] }
-                    },
-                  },
-                },
-              ],
-              as: "isSaveToWatchLater",
-            },
-          },
-          {
-            $project: {
-              like: 1,
-              dislike: 1,
-              shareCount: 1,
-              title: 1,
-              videoType: 1,
-              videoTime: 1,
-              videoUrl: 1,
-              videoImage: 1,
-              description: 1,
-              hashTag: 1,
-              // userId: 1,
-              channelId: 1,
-              commentType: 1,
-              videoPrivacyType: 1,
-              createdAt: 1,
-              channelName: "$channel.fullName",
-              channelImage: "$channel.image",
-              totalComments: { $size: "$totalComments" },
-              channelType: "$channel.channelType",
-              subscriptionCost: "$channel.subscriptionCost",
-              videoUnlockCost: "$channel.videoUnlockCost",
-              isSubscribed: {
-                $cond: [{ $eq: [{ $size: "$isSubscribed" }, 0] }, false, true],
-              },
-              isSaveToWatchLater: {
-                $cond: [{ $eq: [{ $size: "$isSaveToWatchLater" }, 0] }, false, true],
-              },
-              isLike: {
-                $cond: [{ $eq: ["$likeHistory.likeOrDislike", "like"] }, true, false],
-              },
-              isDislike: {
-                $cond: [{ $eq: ["$likeHistory.likeOrDislike", "dislike"] }, true, false],
-              },
-              views: { $size: "$views" },
-            },
-          },
-        ]),
+      const nowDate = now.toDate();
+      const [watchedIds, excludeVideoIds, excludeShortIds] = await Promise.all([
+        getWatchedVideoIds(req, userId),
+        Promise.resolve(parseObjectIdList(req.headers["x-exclude-video-ids"] || req.query.excludeVideoIds)),
+        Promise.resolve(parseObjectIdList(req.headers["x-exclude-short-ids"] || req.query.excludeShortIds)),
       ]);
 
-      // if (!user) {
-      //   return res.status(200).json({ status: false, message: "User does not found!" });
-      // }
+      const postsLimit = Math.max(1, Math.floor(limit / 3));
+      const postDetailStages = buildHomeVideoDetailStages(userId, nowDate);
 
-      // if (user.isBlock) {
-      //   return res.status(200).json({ status: false, message: "you are blocked by admin!" });
-      // }
+      const [longVideos, posts, shorts] = await Promise.all([
+        fetchUnwatchedThenRandomWatched({
+          baseMatch: {
+            isActive: true,
+            scheduleType: 2,
+            visibilityType: 1,
+            videoType: 1,
+          },
+          watchedIds,
+          excludeIds: excludeVideoIds,
+          start,
+          limit,
+          detailStages: buildHomeVideoDetailStages(userId, nowDate),
+        }),
+        Video.aggregate([
+          {
+            $match: {
+              isActive: true,
+              scheduleType: 2,
+              visibilityType: 1,
+              videoType: 3,
+              ...(excludeVideoIds.length > 0 ? { _id: { $nin: excludeVideoIds } } : {}),
+            },
+          },
+          { $sort: { createdAt: -1 } },
+          { $skip: (Math.max(1, start) - 1) * postsLimit },
+          { $limit: postsLimit },
+          ...postDetailStages,
+        ]),
+        fetchUnwatchedThenRandomWatched({
+          baseMatch: {
+            isActive: true,
+            scheduleType: 2,
+            visibilityType: 1,
+            videoType: 2,
+          },
+          watchedIds,
+          excludeIds: excludeShortIds,
+          start,
+          limit,
+          detailStages: buildShortDetailStages(userId),
+        }),
+      ]);
 
       return res.status(200).json({
         status: true,
         message: "Retrive videos for the user!",
         data: {
-          videos: arrangeVideosAndPosts(videos),
+          videos: arrangeVideosAndPosts([...longVideos, ...posts]),
           shorts: shorts,
         },
       });

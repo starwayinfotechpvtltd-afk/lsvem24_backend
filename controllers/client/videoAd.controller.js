@@ -5,6 +5,7 @@ const User = require("../../models/user.model");
 const History = require("../../models/history.model");
 const { generateHistoryUniqueId } = require("../../util/generateHistoryUniqueId");
 const { resolveMatchingZones } = require("../../util/zoneResolver");
+const { checkUserPremiumAccess } = require("../../util/premiumAccess");
 
 const uploadVideoAd = async (req, res) => {
   try {
@@ -248,8 +249,8 @@ const getLongVideoAds = async (req, res) => {
     const { placement, userId } = req.query;
 
     if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-      const user = await User.findById(userId).select("isPremiumPlan plan");
-      if (user && user.isPremiumPlan) {
+      const { hasPremium } = await checkUserPremiumAccess(userId);
+      if (hasPremium) {
         return res.status(200).json({
           message: "User has an active premium plan. Ads disabled.",
           status: true,
@@ -306,8 +307,8 @@ const getShortsFeedAds = async (req, res) => {
     const { userId } = req.query;
 
     if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-      const user = await User.findById(userId).select("isPremiumPlan plan");
-      if (user && user.isPremiumPlan) {
+      const { hasPremium } = await checkUserPremiumAccess(userId);
+      if (hasPremium) {
         return res.status(200).json({
           message: "User has an active premium plan. Ads disabled.",
           status: true,

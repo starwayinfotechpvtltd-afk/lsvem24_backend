@@ -11,7 +11,20 @@ app.use(cors());
 //logging middleware
 var logger = require("morgan");
 app.use(logger("dev"));
-app.use(express.json({ limit: "5000mb" }));
+app.use(
+  express.json({
+    limit: "5000mb",
+    verify: (req, res, buf) => {
+      if (
+        req.originalUrl &&
+        (req.originalUrl.includes("/webhooks/razorpay") ||
+          req.originalUrl.includes("/razorpay/webhook"))
+      ) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: "5000mb" }));
 
 //path
@@ -188,5 +201,17 @@ cron.schedule("0 0 * * *", async () => {
     }
   } catch (error) {
     console.error("Error in the cron job:", error);
+  }
+});
+
+// Schedule subscription maintenance every 30 minutes (trial ending soon reminders & expiration sync)
+const { runSubscriptionMaintenanceCron } = require("./util/premiumAccess");
+const { notifyTrialEndingSoon } = require("./util/subscriptionNotificationService");
+
+cron.schedule("*/30 * * * *", async () => {
+  try {
+    await runSubscriptionMaintenanceCron({ notifyTrialEndingSoon });
+  } catch (error) {
+    console.error("Error in subscription maintenance cron:", error);
   }
 });

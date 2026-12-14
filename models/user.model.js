@@ -35,6 +35,22 @@ const userSchema = new mongoose.Schema(
     date: { type: String, default: null },
 
     isPremiumPlan: { type: Boolean, default: false },
+    isLifetimePremium: {
+    type: Boolean,
+    default: false
+},
+
+premiumGrantedByAdmin: {
+    type: Boolean,
+    default: false
+},
+    isPremium: { type: Boolean, default: false },
+    activeSubscriptionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Subscription",
+      default: null,
+    },
+    hasUsedFreeTrial: { type: Boolean, default: false },
     plan: {
       planStartDate: { type: String, default: null }, //premium plan start date
       planEndDate: { type: String, default: null }, //Premium plan end date

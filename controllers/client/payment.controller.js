@@ -453,19 +453,31 @@ exports.updateRazorpayPaymentFailed = async (req, res) => {
   }
 };
 
+exports.fulfillOrder = fulfillOrder;
+
 /**
  * POST /api/client/payment/razorpay/webhook
  * Optional webhook listener from Razorpay dashboard to fulfill asynchronous payments.
  */
 exports.razorpayWebhook = async (req, res) => {
   try {
+    const event = req.body?.event || "";
+    if (event.startsWith("subscription.") || req.body?.payload?.subscription?.entity) {
+      const webhookController = require("./webhook.controller");
+      return webhookController.handleRazorpayWebhook(req, res);
+    }
+
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     const webhookSignature = req.headers["x-razorpay-signature"];
 
-    if (webhookSecret && webhookSignature) {
+    if (webhookSecret) {
+      if (!webhookSignature) {
+        return res.status(400).json({ status: false, message: "Missing webhook signature." });
+      }
+      const payloadToHash = req.rawBody ? req.rawBody : JSON.stringify(req.body);
       const expectedSignature = crypto
         .createHmac("sha256", webhookSecret)
-        .update(JSON.stringify(req.body))
+        .update(payloadToHash)
         .digest("hex");
 
       if (expectedSignature !== webhookSignature) {
@@ -473,7 +485,6 @@ exports.razorpayWebhook = async (req, res) => {
       }
     }
 
-    const event = req.body.event;
     const payload = req.body.payload;
 
     if (event === "order.paid" || event === "payment.captured") {

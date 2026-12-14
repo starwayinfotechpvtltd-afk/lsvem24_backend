@@ -928,57 +928,21 @@ exports.getProfile = async (req, res) => {
         .json({ status: false, message: "you are blocked by the admin." });
     }
 
-    if (user.plan.planStartDate !== null && user.plan.premiumPlanId !== null) {
-      console.log("Check plan in get user profile API");
+    const [syncedUser, monetizationUpdateUser] = await Promise.all([
+      checkPlan(user._id),
+      !user.isMonetization ? monetizationEnabled(user._id) : Promise.resolve(null),
+    ]);
 
-      const [updateUser, monetizationUpdateUser] = await Promise.all([
-        checkPlan(user._id),
-        !user.isMonetization
-          ? monetizationEnabled(user._id)
-          : Promise.resolve(),
-      ]);
-
-      if (!user.isMonetization) {
-        console.log(
-          "Check monetization with checkPlan function in get user profile API",
-        );
-        console.log(
-          "monetizationUpdateUser isMonetization",
-          monetizationUpdateUser.isMonetization,
-        );
-
-        updateUser.isMonetization = monetizationUpdateUser.isMonetization; //Merge the updates from both functions
-      }
-
-      return res
-        .status(200)
-        .json({
-          status: true,
-          message: "Profile of the user updated by admin!",
-          user: updateUser,
-        });
+    const finalUser = syncedUser || user;
+    if (!user.isMonetization && monetizationUpdateUser) {
+      finalUser.isMonetization = monetizationUpdateUser.isMonetization;
     }
 
-    if (!user.isMonetization) {
-      console.log("check monetization in get user profile API");
-
-      const updateUser = await monetizationEnabled(user._id);
-      return res
-        .status(200)
-        .json({
-          status: true,
-          message: "Retrive profile of the user.",
-          user: updateUser,
-        });
-    }
-
-    return res
-      .status(200)
-      .json({
-        status: true,
-        message: "Retrive profile of the user.",
-        user: user,
-      });
+    return res.status(200).json({
+      status: true,
+      message: "Retrive profile of the user.",
+      user: finalUser,
+    });
   } catch (error) {
     console.log(error);
     return res
